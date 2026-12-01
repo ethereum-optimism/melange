@@ -106,6 +106,23 @@ test:
 		require.ElementsMatch(t, []string{"pretend-baselayout", "replayout"}, names)
 	})
 
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "vars-file with test", args: []string{"--vars-file", filepath.Join(dir, "vars.yaml")}},
+		{name: "build-option with test", args: []string{"--build-option", "foo"}},
+		{name: "vars-file and build-option with test", args: []string{"--vars-file", filepath.Join(dir, "vars.yaml"), "--build-option", "foo"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := filepath.Join(t.TempDir(), "out.lock.json")
+			args := append([]string{"--test", recipe, "--arch", "x86_64", "--apk-cache-dir", t.TempDir(), "-o", out}, tc.args...)
+			require.ErrorContains(t, runLockCmd(t, args...), "--vars-file and --build-option apply to the build environment, not with --test")
+			_, err := os.Stat(out)
+			require.ErrorIs(t, err, os.ErrNotExist)
+		})
+	}
+
 	t.Run("package argument without test", func(t *testing.T) {
 		require.ErrorContains(t, runLockCmd(t, append([]string{recipe, "replayout"}, common...)...), "only accepted with --test")
 	})

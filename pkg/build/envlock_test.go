@@ -16,6 +16,7 @@ package build
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -26,6 +27,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	apko_build "chainguard.dev/apko/pkg/build"
 	apko_types "chainguard.dev/apko/pkg/build/types"
 	"chainguard.dev/apko/pkg/lock"
 	"chainguard.dev/apko/pkg/tarfs"
@@ -295,6 +297,189 @@ func TestEnvLockOfflineInstall(t *testing.T) {
 	}
 }
 
+func TestEnvLockLocalPackages(t *testing.T) {
+	const arch = "x86_64"
+	locked := []string{"pretend-baselayout", "replayout"}
+	apkFile := func(repo, name string) string {
+		return filepath.Join(repo, arch, name+"-1.0.0-r0.apk")
+	}
+	digest := func(t *testing.T, file string) string {
+		t.Helper()
+		b, err := os.ReadFile(file)
+		require.NoError(t, err)
+		return lock.FormatSHA256(func() []byte { s := sha256.Sum256(b); return s[:] }())
+	}
+	digests := func(t *testing.T, repo string) map[string]string {
+		t.Helper()
+		out := map[string]string{}
+		for _, name := range locked {
+			out[name] = digest(t, apkFile(repo, name))
+		}
+		return out
+	}
+	specs := func(d map[string]string) []string {
+		out := []string{}
+		for _, name := range locked {
+			if v, ok := d[name]; ok {
+				out = append(out, name+"="+v)
+			}
+		}
+		return out
+	}
+
+	tests := []struct {
+		name string
+		// prepare edits the local repository after it was locked.
+		prepare func(t *testing.T, repo string)
+		// localPackages returns the --local-package values from the digests
+		// of the packages that were locked.
+		localPackages func(t *testing.T, repo string, d map[string]string) []string
+		wantErr       string
+	}{
+		{
+			name: "installs local packages with matching digests",
+			localPackages: func(_ *testing.T, _ string, d map[string]string) []string {
+				return specs(d)
+			},
+		},
+		{
+			name: "wrong digest fails",
+			localPackages: func(_ *testing.T, _ string, d map[string]string) []string {
+				d["replayout"] = lock.FormatSHA256(make([]byte, sha256.Size))
+				return specs(d)
+			},
+			wantErr: "which matches no --local-package replayout digest",
+		},
+		{
+			name: "digest of another local package fails",
+			localPackages: func(_ *testing.T, _ string, d map[string]string) []string {
+				d["replayout"] = d["pretend-baselayout"]
+				return specs(d)
+			},
+			wantErr: "which matches no --local-package replayout digest",
+		},
+		{
+			name: "local package changed after it was locked fails",
+			prepare: func(t *testing.T, repo string) {
+				f, err := os.OpenFile(apkFile(repo, "replayout"), os.O_WRONLY|os.O_APPEND, 0)
+				require.NoError(t, err)
+				_, err = f.Write([]byte("tampered"))
+				require.NoError(t, err)
+				require.NoError(t, f.Close())
+			},
+			localPackages: func(_ *testing.T, _ string, d map[string]string) []string {
+				return specs(d)
+			},
+			wantErr: "which matches no --local-package replayout digest",
+		},
+		{
+			name: "local package replaced by another valid package fails",
+			prepare: func(t *testing.T, repo string) {
+				other, err := os.ReadFile(apkFile(repo, "custom-ca-certs-2"))
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(apkFile(repo, "replayout"), other, 0o644))
+			},
+			localPackages: func(t *testing.T, repo string, d map[string]string) []string {
+				d["replayout"] = digest(t, apkFile(repo, "replayout"))
+				return specs(d)
+			},
+			wantErr: "contains custom-ca-certs-2-1.0.0-r0 (x86_64)",
+		},
+		{
+			name: "missing local package fails",
+			prepare: func(t *testing.T, repo string) {
+				require.NoError(t, os.Remove(apkFile(repo, "replayout")))
+			},
+			localPackages: func(_ *testing.T, _ string, d map[string]string) []string {
+				return specs(d)
+			},
+			wantErr: "replayout-1.0.0-r0.apk was not found in local repositories",
+		},
+		{
+			name: "local package without a digest fails",
+			localPackages: func(_ *testing.T, _ string, d map[string]string) []string {
+				delete(d, "replayout")
+				return specs(d)
+			},
+			wantErr: "is local: pass --local-package replayout=sha256:<hex>",
+		},
+		{
+			name:    "no digests fails",
+			wantErr: "is local: pass --local-package",
+		},
+		{
+			name: "digest for a package that is not a local entry fails",
+			localPackages: func(_ *testing.T, _ string, d map[string]string) []string {
+				return append(specs(d), "custom-ca-certs-1="+d["replayout"])
+			},
+			wantErr: "--local-package given for packages that are not local entries of the lock: custom-ca-certs-1",
+		},
+		{
+			name: "malformed digest fails",
+			localPackages: func(_ *testing.T, _ string, d map[string]string) []string {
+				return append(specs(d), "replayout=sha256:abcd")
+			},
+			wantErr: `invalid local package "replayout=sha256:abcd"`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			repo := copyDir(t, filepath.Join("testdata", "envlock"))
+			ic := apko_types.ImageConfiguration{
+				Contents: apko_types.ImageContents{
+					Repositories: []string{repo},
+					Keyring:      []string{filepath.Join(repo, "melange.rsa.pub")},
+					Packages:     []string{"replayout"},
+				},
+			}
+			b := &Build{Arch: apko_types.ParseArchitecture(arch), ApkCacheDir: t.TempDir(), Configuration: &config.Configuration{}}
+
+			l, err := generateEnvLock(ctx, "melange.yaml", []envToLock{{
+				arch:     b.Arch,
+				ic:       ic,
+				apkoOpts: append(b.guestApkoOptions(""), apko_build.WithMarkLocalPackages(true)),
+			}})
+			require.NoError(t, err)
+			var names []string
+			for _, p := range l.Contents.Packages {
+				require.True(t, p.Local, "package %s is not a local entry", p.Name)
+				require.Empty(t, p.SHA256)
+				names = append(names, p.Name)
+			}
+			require.ElementsMatch(t, locked, names)
+			lockFile := filepath.Join(t.TempDir(), "melange.lock.json")
+			require.NoError(t, l.SaveToFile(lockFile))
+
+			d := digests(t, repo)
+			if tt.prepare != nil {
+				tt.prepare(t, repo)
+			}
+			b.Guest = GuestEnvironment{LockFile: lockFile, RequireStrongChecksums: true}
+			if tt.localPackages != nil {
+				b.Guest.LocalPackages = tt.localPackages(t, repo, d)
+			}
+
+			net := countNetwork(t)
+			err = func() error {
+				bc, err := b.newGuestContext(ctx, ic, tarfs.New(), t.TempDir())
+				if err != nil {
+					return err
+				}
+				return bc.BuildImage(ctx)
+			}()
+			require.Zero(t, net.count.Load(), "local guest made network requests")
+
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, []string{"pretend-baselayout=1.0.0-r0", "replayout=1.0.0-r0"}, b.Configuration.Environment.Contents.Packages)
+		})
+	}
+}
+
 func TestGuestEnvironmentValidate(t *testing.T) {
 	qemu := namedRunner{name: container.QemuName}
 	tests := []struct {
@@ -404,6 +589,41 @@ func TestGenerateEnvLockRejectsDivergentArchitectures(t *testing.T) {
 
 	_, err = generateEnvLock(context.Background(), "melange.yaml", nil)
 	require.ErrorContains(t, err, "no architecture to lock")
+}
+
+func TestGenerateEnvLockRejectsKeyringDifferingAcrossArchitectures(t *testing.T) {
+	key, err := os.ReadFile(filepath.Join("testdata", "envlock", "melange.rsa.pub"))
+	require.NoError(t, err)
+	var keyRequests atomic.Int64
+	files := http.FileServer(http.Dir(filepath.Join("testdata", "envlock")))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/melange.rsa.pub" {
+			n := keyRequests.Add(1)
+			_, _ = w.Write(append(key, []byte(strings.Repeat("\n", int(n)))...))
+			return
+		}
+		files.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	ic := apko_types.ImageConfiguration{
+		Contents: apko_types.ImageContents{
+			Repositories: []string{srv.URL},
+			Keyring:      []string{srv.URL + "/melange.rsa.pub"},
+			Packages:     []string{"replayout"},
+		},
+	}
+	envs := []envToLock{}
+	for _, arch := range []string{"x86_64", "aarch64"} {
+		b := &Build{Arch: apko_types.ParseArchitecture(arch), Configuration: &config.Configuration{}}
+		envs = append(envs, envToLock{arch: b.Arch, ic: ic, apkoOpts: b.guestApkoOptions("")})
+	}
+
+	_, err = generateEnvLock(context.Background(), "melange.yaml", envs[:1])
+	require.NoError(t, err)
+
+	_, err = generateEnvLock(context.Background(), "melange.yaml", envs)
+	require.ErrorContains(t, err, "/melange.rsa.pub resolved to different content for different architectures")
 }
 
 func TestPackageName(t *testing.T) {
